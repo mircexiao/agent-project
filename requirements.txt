@@ -1,0 +1,7 @@
+fastapi
+uvicorn[standard]
+openai
+httpx
+# 可选：装了 pytest 可用 `python -m pytest tests -q`
+# 没装也能跑：python tests/run_tests.py
+# pytest

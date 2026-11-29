@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Streaming Agent Gateway</title>
+<style>
+  :root {
+    --bg: #f7f8fa;
+    --card: #ffffff;
+    --text: #1f2328;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --primary: #2563eb;
+    --success: #16a34a;
+    --danger: #dc2626;
+    --warn: #d97706;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 24px;
+    background: var(--bg); color: var(--text);
+    font: 14px/1.6 system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; }
+  h1 { font-size: 18px; margin: 0 0 4px; font-weight: 600; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; margin-bottom: 16px;
+  }
+  .row { display: flex; gap: 8px; align-items: flex-end; }
+  textarea {
+    flex: 1; resize: vertical; min-height: 64px; padding: 10px 12px;
+    border: 1px solid var(--border); border-radius: 8px;
+    font: inherit; color: inherit; outline: none;
+  }
+  textarea:focus { border-color: var(--primary); }
+  button {
+    padding: 10px 18px; border: 0; border-radius: 8px; cursor: pointer;
+    font: inherit; font-weight: 500; background: var(--primary); color: #fff;
+  }
+  button:disabled { background: #c7cdd6; cursor: not-allowed; }
+  button.ghost { background: #fff; color: var(--danger); border: 1px solid var(--border); }
+  button.ghost:disabled { color: #b6bcc6; }
+  .meta { display: flex; gap: 12px; font-size: 12px; color: var(--muted); margin-top: 10px; align-items: center; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #c7cdd6; display: inline-block; }
+  .dot.running { background: var(--primary); animation: pulse 1.2s infinite; }
+  .dot.ok { background: var(--success); }
+  .dot.err { background: var(--danger); }
+  .dot.cancel { background: var(--warn); }
+  @keyframes pulse { 50% { opacity: .35; } }
+  #output { white-space: pre-wrap; word-break: break-word; min-height: 60px; }
+  .tool {
+    margin: 8px 0; padding: 8px 10px; border-left: 3px solid var(--primary);
+    background: #f4f7ff; border-radius: 0 6px 6px 0; font-size: 13px;
+  }
+  .tool .name { font-weight: 600; }
+  .tool pre {
+    margin: 6px 0 0; padding: 8px; background: #fff; border: 1px solid var(--border);
+    border-radius: 6px; font: 12px/1.5 ui-monospace, Consolas, monospace;
+    white-space: pre-wrap; max-height: 220px; overflow: auto;
+  }
+  .banner { font-size: 12px; padding: 6px 10px; border-radius: 6px; margin-bottom: 8px; display: none; }
+  .banner.err { display: block; background: #fef2f2; color: var(--danger); border: 1px solid #fecaca; }
+  .banner.warn { display: block; background: #fffbeb; color: var(--warn); border: 1px solid #fde68a; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Streaming Agent Gateway</h1>
+  <div class="sub">事件流 · 可观察 · 可取消 · 断线可续</div>
+
+  <div class="card">
+    <div class="row">
+      <textarea id="input" placeholder="让它做点事，比如：看看 app 目录里有什么，然后读一下 loop.py">看看 app 目录里有什么</textarea>
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        <button id="send">发送</button>
+        <button id="cancel" class="ghost" disabled>取消</button>
+      </div>
+    </div>
+    <div class="meta">
+      <span><span class="dot" id="dot"></span> <span id="status">空闲</span></span>
+      <span id="runId"></span>
+      <span id="seq"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="banner" id="banner"></div>
+    <div id="output"></div>
+  </div>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const output = $("output");
+const input = $("input");
+const sendBtn = $("send");
+const cancelBtn = $("cancel");
+const dot = $("dot");
+const statusEl = $("status");
+const banner = $("banner");
+
+let runId = null;
+let es = null;
+let lastSeq = -1;       // 去重：断线重连时服务端会重放，seq <= lastSeq 的丢弃
+let pending = "";       // rAF 攒批：一秒 60 帧，别每来一个字都动 DOM
+let rafId = null;
+
+/* ---------- 渲染 ---------- */
+function flushText() {
+  rafId = null;
+  if (!pending) return;
+  output.appendChild(document.createTextNode(pending));
+  pending = "";
+  window.scrollTo(0, document.body.scrollHeight);
+}
+function appendText(s) {
+  pending += s;
+  if (!rafId) rafId = requestAnimationFrame(flushText);
+}
+function addBanner(text, kind) {
+  banner.textContent = text;
+  banner.className = "banner " + kind;
+}
+function clearBanner() { banner.className = "banner"; }
+
+function addTool(data) {
+  const box = document.createElement("div");
+  box.className = "tool";
+  box.dataset.callId = data.call_id || "";
+  box.innerHTML = `<div><span class="name">${escapeHtml(data.name)}</span> `
+    + `<span style="color:var(--muted)">参数 ${escapeHtml(data.args || "{}")}</span>`
+    + `<span class="result" style="color:var(--muted)"> · 执行中…</span></div>`;
+  output.appendChild(box);
+  return box;
+}
+function finishTool(data) {
+  const boxes = output.querySelectorAll(".tool");
+  for (const box of boxes) {
+    if (box.dataset.callId === (data.call_id || "")) {
+      const mark = data.ok ? "✓ 完成" : "✗ 失败";
+      const color = data.ok ? "var(--success)" : "var(--danger)";
+      box.querySelector(".result").innerHTML = ` · <span style="color:${color}">${mark}</span>`;
+      const pre = document.createElement("pre");
+      pre.textContent = data.result || "";
+      box.appendChild(pre);
+      return;
+    }
+  }
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function setStatus(text, cls) { statusEl.textContent = text; dot.className = "dot " + (cls || ""); }
+function resetOutput() { output.innerHTML = ""; pending = ""; lastSeq = -1; }
+
+/* ---------- 事件处理 ---------- */
+const TERMINAL = ["run.completed", "run.failed", "run.cancelled"];
+
+function onEvent(type, e) {
+  const payload = JSON.parse(e.data);
+  if (payload.seq <= lastSeq) return;         // 重放去重
+  lastSeq = payload.seq;
+  $("seq").textContent = "seq " + payload.seq;
+
+  const data = payload.data || {};
+  switch (type) {
+    case "run.started":
+      setStatus("推理中…", "running");
+      break;
+    case "text.delta":
+      appendText(data.delta || "");
+      break;
+    case "tool.started":
+      setStatus("调用工具…", "running");
+      addTool(data);
+      break;
+    case "tool.completed":
+      finishTool(data);
+      setStatus("推理中…", "running");
+      break;
+    case "run.retrying":
+      addBanner(`模型调用失败，第 ${data.attempt} 次重试（${data.code}）`, "warn");
+      break;
+    case "run.completed":
+      setStatus(`完成 · ${data.steps} 步`, "ok");
+      closeStream();
+      break;
+    case "run.failed":
+      setStatus("失败", "err");
+      addBanner(`[${data.code}] ${data.hint || data.message || ""}`, "err");
+      closeStream();
+      break;
+    case "run.cancelled":
+      setStatus(`已取消（${data.cancelled_at}）`, "cancel");
+      closeStream();
+      break;
+  }
+}
+
+function closeStream() {
+  if (es) { es.close(); es = null; }
+  sendBtn.disabled = false;
+  cancelBtn.disabled = true;
+}
+
+/* ---------- 流程 ---------- */
+async function send() {
+  const text = input.value.trim();
+  if (!text) return;
+  resetOutput();
+  clearBanner();
+  sendBtn.disabled = true;
+  cancelBtn.disabled = true;
+  setStatus("创建任务…", "running");
+
+  let info;
+  try {
+    const resp = await fetch("/runs", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: text }),
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    info = await resp.json();
+  } catch (err) {
+    setStatus("创建失败", "err");
+    addBanner("创建任务失败：" + err.message, "err");
+    sendBtn.disabled = false;
+    return;
+  }
+
+  runId = info.run_id;
+  $("runId").textContent = runId;
+  cancelBtn.disabled = false;
+
+  // EventSource 只能 GET，正好我们的订阅接口就是 GET；
+  // 浏览器会自动重连，重连时自动带上 Last-Event-ID（我们的 id 就是 seq）
+  es = new EventSource(`/runs/${runId}/events`);
+  for (const type of ["run.started", "text.delta", "tool.started", "tool.completed",
+                       "run.retrying", ...TERMINAL]) {
+    es.addEventListener(type, (e) => onEvent(type, e));
+  }
+  es.onerror = () => {
+    if (!es) return;
+    // 连接断了但服务端任务还在跑（断连 ≠ 取消）
+    addBanner("连接断开，正在自动重连（服务端任务未受影响）…", "warn");
+  };
+}
+
+async function cancel() {
+  if (!runId) return;
+  cancelBtn.disabled = true;
+  setStatus("正在取消…", "cancel");
+  try {
+    const resp = await fetch(`/runs/${runId}/cancel`, { method: "POST" });
+    const body = await resp.json();
+    if (resp.status === 202) {
+      addBanner("取消请求已接受，等待 Loop 在下一个检查点停下…", "warn");
+    } else {
+      addBanner(body.detail || "无法取消", "err");
+    }
+  } catch (err) {
+    addBanner("取消请求失败：" + err.message, "err");
+  }
+}
+
+sendBtn.addEventListener("click", send);
+cancelBtn.addEventListener("click", cancel);
+input.addEventListener("keydown", (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") send();
+});
+</script>
+</body>
+</html>

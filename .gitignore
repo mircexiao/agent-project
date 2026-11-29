@@ -1,0 +1,14 @@
+# 密钥：绝对不能进仓库
+.env
+
+# 本地数据库（运行时生成）
+*.db
+*.db-wal
+*.db-shm
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
